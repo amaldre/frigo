@@ -1,201 +1,275 @@
 """
-Couche données SQLite pour l'inventaire frigo et le menu.
-Connexion mise en cache via Streamlit pour éviter de recréer la connexion à chaque rerun.
+Couche données CSV pour l'inventaire frigo et le menu.
+Compatible Streamlit Cloud (pas de SQLite). Les données sont dans le dossier data/.
+Si le dossier du projet n'est pas inscriptible (ex. Cloud), utilisation de /tmp.
 """
-import sqlite3
+import csv
+import tempfile
 from datetime import date
 from pathlib import Path
 
-# Fichier DB dans le répertoire du projet
-DB_PATH = Path(__file__).parent / "inventaire.db"
+def _get_data_dir():
+    base = Path(__file__).parent / "data"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        (base / ".write_test").write_text("")
+        (base / ".write_test").unlink(missing_ok=True)
+        return base
+    except (OSError, PermissionError):
+        base = Path(tempfile.gettempdir()) / "inventaire_frigo"
+        base.mkdir(parents=True, exist_ok=True)
+        return base
+
+DATA_DIR = _get_data_dir()
+ALIMENTS_CSV = DATA_DIR / "aliments.csv"
+PLATS_CSV = DATA_DIR / "plats.csv"
+INGREDIENTS_CSV = DATA_DIR / "ingredients.csv"
+
+ALIMENTS_HEADER = ["id", "nom", "date_peremption", "quantite", "date_ajout", "perimable"]
+PLATS_HEADER = ["id", "nom"]
+INGREDIENTS_HEADER = ["id", "plat_id", "nom", "quantite_requise"]
 
 
 def get_conn():
-    """Retourne une connexion SQLite (à appeler via st.cache_resource dans app.py)."""
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+    """Retourne le chemin du dossier data (compatibilité avec l'interface utilisée par app.py)."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    return DATA_DIR
 
 
 def init_db(conn):
-    """Crée les tables aliments, plats, ingredients si elles n'existent pas."""
-    conn.executescript("""
-        CREATE TABLE IF NOT EXISTS aliments (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            nom TEXT NOT NULL,
-            date_peremption DATE NOT NULL,
-            quantite TEXT,
-            date_ajout DATE DEFAULT CURRENT_DATE,
-            perimable INTEGER DEFAULT 1
-        );
-        CREATE TABLE IF NOT EXISTS plats (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            nom TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS ingredients (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            plat_id INTEGER NOT NULL,
-            nom TEXT NOT NULL,
-            quantite_requise TEXT,
-            FOREIGN KEY (plat_id) REFERENCES plats(id) ON DELETE CASCADE
-        );
-    """)
-    conn.commit()
-    # Migration : ajouter la colonne perimable si elle n'existe pas (bases créées avant)
-    try:
-        conn.execute("ALTER TABLE aliments ADD COLUMN perimable INTEGER DEFAULT 1")
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass  # colonne déjà présente
+    """Crée les fichiers CSV avec en-têtes s'ils n'existent pas."""
+    for path, header in [
+        (ALIMENTS_CSV, ALIMENTS_HEADER),
+        (PLATS_CSV, PLATS_HEADER),
+        (INGREDIENTS_CSV, INGREDIENTS_HEADER),
+    ]:
+        if not path.exists():
+            with open(path, "w", newline="", encoding="utf-8") as f:
+                csv.writer(f).writerow(header)
+
+
+def _read_csv(path, header):
+    """Lit un CSV et retourne une liste de dicts. Les clés sont les noms de colonnes."""
+    if not path.exists():
+        return []
+    rows = []
+    with open(path, "r", encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f, fieldnames=header)
+        next(reader, None)  # skip header
+        for r in reader:
+            if r.get(header[0]) or r.get(header[1]):  # au moins id ou premier champ utile
+                rows.append(r)
+    return rows
+
+
+def _write_csv(path, header, rows):
+    """Écrit une liste de dicts dans un CSV."""
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=header)
+        w.writeheader()
+        w.writerows(rows)
+
+
+def _next_id(rows, key="id"):
+    """Retourne le prochain id (max + 1). rows = liste de dicts avec clé key (entier ou str)."""
+    if not rows:
+        return 1
+    ids = []
+    for r in rows:
+        v = r.get(key)
+        if v is not None and v != "":
+            ids.append(int(v) if isinstance(v, str) and v.isdigit() else int(v))
+    return max(ids) + 1 if ids else 1
+
+
+def _row_to_aliment(r):
+    d = dict(r)
+    if "id" in d and d["id"] != "":
+        d["id"] = int(d["id"]) if str(d["id"]).isdigit() else d["id"]
+    if "perimable" in d:
+        d["perimable"] = 1 if str(d.get("perimable", "1")).strip() in ("1", "True", "true") else 0
+    return d
+
+
+def _row_to_plat(r):
+    d = dict(r)
+    if "id" in d and d["id"] != "":
+        d["id"] = int(d["id"]) if str(d["id"]).isdigit() else d["id"]
+    return d
+
+
+def _row_to_ingredient(r):
+    d = dict(r)
+    if "id" in d and d["id"] != "":
+        d["id"] = int(d["id"]) if str(d["id"]).isdigit() else d["id"]
+    if "plat_id" in d and d["plat_id"] != "":
+        d["plat_id"] = int(d["plat_id"]) if str(d["plat_id"]).isdigit() else d["plat_id"]
+    return d
 
 
 # --- CRUD Aliments ---
 
 def add_aliment(conn, nom, date_peremption=None, quantite=None, perimable=True):
-    """Ajoute un aliment. date_peremption: date ou str (ignoré si perimable=False)."""
     perimable_int = 1 if perimable else 0
     if perimable and date_peremption is not None:
         if isinstance(date_peremption, str):
             date_peremption = date.fromisoformat(date_peremption)
         dp = date_peremption.isoformat()
     else:
-        dp = "9999-12-31"  # sentinelle pour non périssable
-    conn.execute(
-        "INSERT INTO aliments (nom, date_peremption, quantite, perimable) VALUES (?, ?, ?, ?)",
-        (nom.strip(), dp, quantite or "", perimable_int),
-    )
-    conn.commit()
-    return conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        dp = "9999-12-31"
+    today = date.today().isoformat()
+    rows = _read_csv(ALIMENTS_CSV, ALIMENTS_HEADER)
+    new_id = _next_id(rows)
+    row = {
+        "id": new_id,
+        "nom": nom.strip(),
+        "date_peremption": dp,
+        "quantite": quantite or "",
+        "date_ajout": today,
+        "perimable": perimable_int,
+    }
+    rows.append(row)
+    _write_csv(ALIMENTS_CSV, ALIMENTS_HEADER, rows)
+    return new_id
 
 
 def list_aliments(conn, order_by_peremption=True):
-    """Liste tous les aliments. Par défaut tri : périssables par date, puis non périssables."""
-    cur = conn.execute(
-        "SELECT id, nom, date_peremption, quantite, date_ajout, COALESCE(perimable, 1) AS perimable FROM aliments"
-    )
-    rows = [dict(r) for r in cur.fetchall()]
+    rows = [_row_to_aliment(r) for r in _read_csv(ALIMENTS_CSV, ALIMENTS_HEADER)]
     if order_by_peremption:
         today = date.today()
         def sort_key(a):
             if not a.get("perimable", 1):
-                return (999999, 0)  # non périssables à la fin
-            d = date.fromisoformat(a["date_peremption"]) if isinstance(a["date_peremption"], str) else a["date_peremption"]
+                return (999999, 0)
+            d = a["date_peremption"]
+            if isinstance(d, str):
+                d = date.fromisoformat(d)
             return (0, (d - today).days)
         rows.sort(key=sort_key)
     return rows
 
 
 def delete_aliment(conn, aliment_id):
-    """Supprime un aliment par id."""
-    conn.execute("DELETE FROM aliments WHERE id = ?", (aliment_id,))
-    conn.commit()
+    rows = _read_csv(ALIMENTS_CSV, ALIMENTS_HEADER)
+    aid = int(aliment_id)
+    rows = [r for r in rows if int(r.get("id", 0)) != aid]
+    _write_csv(ALIMENTS_CSV, ALIMENTS_HEADER, rows)
 
 
 def get_aliment_by_id(conn, aliment_id):
-    """Retourne un aliment par id ou None."""
-    cur = conn.execute(
-        "SELECT id, nom, date_peremption, quantite, date_ajout, COALESCE(perimable, 1) AS perimable FROM aliments WHERE id = ?",
-        (aliment_id,),
-    )
-    row = cur.fetchone()
-    return dict(row) if row else None
+    rows = [_row_to_aliment(r) for r in _read_csv(ALIMENTS_CSV, ALIMENTS_HEADER)]
+    aid = int(aliment_id)
+    for r in rows:
+        if r.get("id") == aid:
+            return r
+    return None
 
 
 # --- CRUD Plats ---
 
 def add_plat(conn, nom):
-    """Ajoute un plat. Retourne l'id du plat créé."""
-    conn.execute("INSERT INTO plats (nom) VALUES (?)", (nom.strip(),))
-    conn.commit()
-    return conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    rows = _read_csv(PLATS_CSV, PLATS_HEADER)
+    new_id = _next_id(rows)
+    rows.append({"id": new_id, "nom": nom.strip()})
+    _write_csv(PLATS_CSV, PLATS_HEADER, rows)
+    return new_id
 
 
 def list_plats(conn):
-    """Liste tous les plats."""
-    cur = conn.execute("SELECT id, nom FROM plats ORDER BY nom")
-    return [dict(r) for r in cur.fetchall()]
+    rows = [_row_to_plat(r) for r in _read_csv(PLATS_CSV, PLATS_HEADER)]
+    rows.sort(key=lambda x: (x.get("nom") or "").lower())
+    return rows
 
 
 def get_plat(conn, plat_id):
-    """Retourne un plat par id ou None."""
-    cur = conn.execute("SELECT id, nom FROM plats WHERE id = ?", (plat_id,))
-    row = cur.fetchone()
-    return dict(row) if row else None
+    rows = [_row_to_plat(r) for r in _read_csv(PLATS_CSV, PLATS_HEADER)]
+    pid = int(plat_id)
+    for r in rows:
+        if r.get("id") == pid:
+            return r
+    return None
 
 
 def update_plat(conn, plat_id, nom):
-    """Met à jour le nom d'un plat."""
-    conn.execute("UPDATE plats SET nom = ? WHERE id = ?", (nom.strip(), plat_id))
-    conn.commit()
+    rows = _read_csv(PLATS_CSV, PLATS_HEADER)
+    pid = int(plat_id)
+    for r in rows:
+        if r.get("id") == pid:
+            r["nom"] = nom.strip()
+            break
+    _write_csv(PLATS_CSV, PLATS_HEADER, rows)
 
 
 def delete_plat(conn, plat_id):
-    """Supprime un plat et ses ingrédients (CASCADE)."""
-    conn.execute("DELETE FROM ingredients WHERE plat_id = ?", (plat_id,))
-    conn.execute("DELETE FROM plats WHERE id = ?", (plat_id,))
-    conn.commit()
+    pid = int(plat_id)
+    plats = [r for r in _read_csv(PLATS_CSV, PLATS_HEADER) if int(r.get("id", 0)) != pid]
+    _write_csv(PLATS_CSV, PLATS_HEADER, plats)
+    ingredients = [r for r in _read_csv(INGREDIENTS_CSV, INGREDIENTS_HEADER) if int(r.get("plat_id", 0)) != pid]
+    _write_csv(INGREDIENTS_CSV, INGREDIENTS_HEADER, ingredients)
 
 
 # --- CRUD Ingrédients ---
 
 def add_ingredient(conn, plat_id, nom, quantite_requise=None):
-    """Ajoute un ingrédient à un plat."""
-    conn.execute(
-        "INSERT INTO ingredients (plat_id, nom, quantite_requise) VALUES (?, ?, ?)",
-        (plat_id, nom.strip(), quantite_requise or ""),
-    )
-    conn.commit()
-    return conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    rows = _read_csv(INGREDIENTS_CSV, INGREDIENTS_HEADER)
+    new_id = _next_id(rows)
+    rows.append({
+        "id": new_id,
+        "plat_id": int(plat_id),
+        "nom": nom.strip(),
+        "quantite_requise": quantite_requise or "",
+    })
+    _write_csv(INGREDIENTS_CSV, INGREDIENTS_HEADER, rows)
+    return new_id
 
 
 def list_ingredients_for_plat(conn, plat_id):
-    """Liste les ingrédients d'un plat."""
-    cur = conn.execute(
-        "SELECT id, plat_id, nom, quantite_requise FROM ingredients WHERE plat_id = ? ORDER BY nom",
-        (plat_id,),
-    )
-    return [dict(r) for r in cur.fetchall()]
+    rows = [_row_to_ingredient(r) for r in _read_csv(INGREDIENTS_CSV, INGREDIENTS_HEADER)]
+    pid = int(plat_id)
+    rows = [r for r in rows if r.get("plat_id") == pid]
+    rows.sort(key=lambda x: (x.get("nom") or "").lower())
+    return rows
 
 
 def delete_ingredient(conn, ingredient_id):
-    """Supprime un ingrédient par id."""
-    conn.execute("DELETE FROM ingredients WHERE id = ?", (ingredient_id,))
-    conn.commit()
+    rows = _read_csv(INGREDIENTS_CSV, INGREDIENTS_HEADER)
+    iid = int(ingredient_id)
+    rows = [r for r in rows if int(r.get("id", 0)) != iid]
+    _write_csv(INGREDIENTS_CSV, INGREDIENTS_HEADER, rows)
 
 
 def set_ingredients_for_plat(conn, plat_id, ingredients):
-    """
-    Remplace la liste des ingrédients d'un plat.
-    ingredients: liste de dicts {"nom": str, "quantite_requise": str (optionnel)}
-    """
-    conn.execute("DELETE FROM ingredients WHERE plat_id = ?", (plat_id,))
+    all_rows = _read_csv(INGREDIENTS_CSV, INGREDIENTS_HEADER)
+    pid = int(plat_id)
+    rows = [r for r in all_rows if int(r.get("plat_id", 0)) != pid]
+    next_id = _next_id(all_rows)
     for ing in ingredients:
         nom = (ing.get("nom") or "").strip()
         if nom:
-            add_ingredient(conn, plat_id, nom, ing.get("quantite_requise"))
-    conn.commit()
+            rows.append({
+                "id": next_id,
+                "plat_id": pid,
+                "nom": nom,
+                "quantite_requise": ing.get("quantite_requise") or "",
+            })
+            next_id += 1
+    _write_csv(INGREDIENTS_CSV, INGREDIENTS_HEADER, rows)
 
 
 # --- Vérification ingrédients vs inventaire ---
 
 def find_matching_aliments(conn, nom_ingredient):
-    """
-    Retourne les aliments dont le nom correspond (insensible à la casse).
-    Chaque entrée inclut les infos aliment + jours_restants (None si non périssable).
-    """
-    cur = conn.execute(
-        "SELECT id, nom, date_peremption, quantite, COALESCE(perimable, 1) AS perimable FROM aliments WHERE LOWER(TRIM(nom)) = LOWER(?)",
-        (nom_ingredient.strip(),),
-    )
-    rows = cur.fetchall()
+    nom_ingredient = nom_ingredient.strip().lower()
+    rows = [_row_to_aliment(r) for r in _read_csv(ALIMENTS_CSV, ALIMENTS_HEADER)]
     today = date.today()
     result = []
     for r in rows:
+        if (r.get("nom") or "").strip().lower() != nom_ingredient:
+            continue
         d = dict(r)
         if not d.get("perimable", 1):
-            d["jours_restants"] = None  # non périssable = toujours dispo
+            d["jours_restants"] = None
         else:
-            dp = d["date_peremption"]
+            dp = d.get("date_peremption")
             if isinstance(dp, str):
                 dp = date.fromisoformat(dp)
             d["jours_restants"] = (dp - today).days
@@ -204,13 +278,8 @@ def find_matching_aliments(conn, nom_ingredient):
 
 
 def get_ingredients_manquants(conn):
-    """
-    Agrège tous les ingrédients des plats et indique lesquels sont manquants
-    (absents de l'inventaire ou uniquement périmés).
-    Retourne une liste de dicts: nom, quantites (liste de quantite_requise), plats (noms des plats).
-    """
     plats = list_plats(conn)
-    manquants = {}  # nom_lower -> {nom, quantites: [], plats: []}
+    manquants = {}
     for p in plats:
         for ing in list_ingredients_for_plat(conn, p["id"]):
             nom = (ing.get("nom") or "").strip()
@@ -218,7 +287,6 @@ def get_ingredients_manquants(conn):
                 continue
             key = nom.lower()
             match = find_matching_aliments(conn, nom)
-            # Manquant si pas de match ou seulement des aliments périmés (jours_restants < 0)
             utilisable = [m for m in match if m.get("jours_restants") is None or m["jours_restants"] >= 0]
             if not utilisable:
                 if key not in manquants:

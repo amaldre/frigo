@@ -27,24 +27,42 @@ L'application s'ouvre dans le navigateur (par défaut http://localhost:8501).
 Pour restreindre l'accès à l'application (utile en déploiement) :
 
 - **En local** : définir la variable d'environnement `INVENTAIRE_PASSWORD` avec le mot de passe souhaité.
-- **Sur Streamlit Community Cloud** : dans les paramètres de l'app (Settings → Secrets), ajouter :
-
-  ```toml
-  password = "votre_mot_de_passe"
-  ```
+- **Sur Streamlit Community Cloud** : voir la section ci-dessous « Ajouter le mot de passe sur l'app déployée ».
 
 Si aucun mot de passe n'est configuré, l'app reste accessible sans authentification. Une fois connecté, un bouton **Déconnexion** apparaît dans la barre latérale.
+
+### Ajouter le mot de passe sur l'app déployée (Streamlit Cloud)
+
+1. Allez sur **[share.streamlit.io](https://share.streamlit.io)** et connectez-vous.
+2. Cliquez sur **votre application** (celle de l'inventaire frigo) dans la liste.
+3. En haut à droite, cliquez sur le menu **⋮** (trois points) puis sur **Settings** (Paramètres).
+4. Dans le menu de gauche, cliquez sur **Secrets**.
+5. Dans la zone de texte, collez exactement ceci (en remplaçant `VotreMotDePasse` par le mot de passe que vous voulez) :
+
+   ```toml
+   password = "VotreMotDePasse"
+   ```
+
+6. Cliquez sur **Save** (Enregistrer).
+7. L'app va se redéployer. À la prochaine visite, une page demandera le mot de passe avant d'accéder à l'inventaire.
+
+**Exemple** : si votre mot de passe est `Frigo2025`, vous devez écrire :
+
+```toml
+password = "Frigo2025"
+```
+
+Les secrets ne sont **pas** dans votre code ni dans GitHub : ils restent sur les serveurs Streamlit et ne sont visibles que par vous.
 
 ## Déploiement (Streamlit Community Cloud)
 
 1. Pousser le projet sur un dépôt Git (GitHub, GitLab, etc.).
 2. Sur [share.streamlit.io](https://share.streamlit.io), créer une nouvelle app, renseigner le dépôt et le fichier principal : `app.py`.
-3. Pour protéger l'accès : ajouter le secret `password` (voir ci-dessus).
-4. La base SQLite (`inventaire.db`) est créée dans le conteneur ; pour une persistance entre redéploiements, prévoir un volume ou une base externe (Supabase, PostgreSQL, etc.).
+3. Pour protéger l'accès : ajouter le secret `password` (voir « Ajouter le mot de passe sur l'app déployée » ci-dessus).
+4. Les données sont stockées dans des fichiers CSV (dossier `data/`). Sur Streamlit Cloud, ce dossier est recréé à chaque déploiement : les données ne sont pas persistantes sauf si vous configurez un volume.
 
 ## Structure du projet
-
-- `app.py` : point d'entrée Streamlit (sidebar, pages Inventaire / Mes plats / Vérification).
-- `database.py` : connexion SQLite, création des tables, CRUD aliments / plats / ingrédients.
+- `app.py` : point d'entrée Streamlit (sidebar, pages Inventaire / Mes plats / Vérification / Liste de courses).
+- `database.py` : stockage CSV (aliments, plats, ingrédients) — compatible déploiement Streamlit Cloud.
+- `data/` : fichiers `aliments.csv`, `plats.csv`, `ingredients.csv` (créés automatiquement au premier lancement).
 - `requirements.txt` : dépendances Python.
-- `inventaire.db` : base SQLite (créée automatiquement au premier lancement).
